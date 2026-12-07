@@ -1,9 +1,11 @@
 blueprint:
-  name: Raumheizung mit Zeitplan, Fenster-, Anwesenheits- und Urlaubserkennung
+  name: Raumheizung mit Zeitplan, Jahreszeiten, Fenster-, Anwesenheits- und Urlaubserkennung
   description: >
-    Steuert alle Thermostate in einem Raum. Ist ein Fenster offen, wird die
-    Heizung ausgeschaltet. Sonst gilt: Zeitplan an und jemand zuhause und kein
-    Urlaub = An-Temperatur, in allen anderen Fällen = Aus-Temperatur.
+    Steuert alle Thermostate in einem Raum. Im Sommer und bei offenem Fenster
+    wird die Heizung ausgeschaltet. In der Übergangszeit wird nur auf die
+    Aus-Temperatur geheizt. Im Winter gilt: Zeitplan an und jemand zuhause
+    (oder Überschreiben aktiv) und kein Urlaub = An-Temperatur, sonst
+    Aus-Temperatur.
     Der Mittelwert aller Temperatursensoren im Raum kann optional als externer
     Messwert an die Thermostate übergeben werden.
   domain: automation
@@ -13,6 +15,63 @@ blueprint:
       description: Thermostate, Temperatursensoren und Fenstersensoren werden aus diesem Bereich gesammelt.
       selector:
         area: {}
+    jahreszeit_entity:
+      name: Jahreszeit (optional)
+      description: >
+        Auswahl-Helfer (oder Sensor) mit dem Zustand "Winter", "Übergang"
+        oder "Sommer". Damit stellst du die Jahreszeit von Hand um. Ist nichts
+        gewählt oder hat die Entität einen anderen Zustand, gelten die Monate
+        darunter.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain:
+                - input_select
+                - select
+                - sensor
+    wintermonate:
+      name: Wintermonate
+      description: Normal heizen nach Zeitplan. Nur genutzt, wenn oben keine Jahreszeit gesetzt ist.
+      default: ["11", "12", "1", "2", "3"]
+      selector:
+        select:
+          multiple: true
+          options:
+            - { label: Januar, value: "1" }
+            - { label: Februar, value: "2" }
+            - { label: März, value: "3" }
+            - { label: April, value: "4" }
+            - { label: Mai, value: "5" }
+            - { label: Juni, value: "6" }
+            - { label: Juli, value: "7" }
+            - { label: August, value: "8" }
+            - { label: September, value: "9" }
+            - { label: Oktober, value: "10" }
+            - { label: November, value: "11" }
+            - { label: Dezember, value: "12" }
+    uebergangsmonate:
+      name: Übergangsmonate
+      description: >
+        Nur auf die Aus-Temperatur heizen. Alle Monate, die weder Winter noch
+        Übergang sind, gelten als Sommer (Heizung aus).
+      default: ["4", "5", "9", "10"]
+      selector:
+        select:
+          multiple: true
+          options:
+            - { label: Januar, value: "1" }
+            - { label: Februar, value: "2" }
+            - { label: März, value: "3" }
+            - { label: April, value: "4" }
+            - { label: Mai, value: "5" }
+            - { label: Juni, value: "6" }
+            - { label: Juli, value: "7" }
+            - { label: August, value: "8" }
+            - { label: September, value: "9" }
+            - { label: Oktober, value: "10" }
+            - { label: November, value: "11" }
+            - { label: Dezember, value: "12" }
     zeitplan:
       name: Heizzeitplan
       description: Zeitplan-Helfer. An = An-Temperatur, Aus = Aus-Temperatur.
@@ -57,6 +116,19 @@ blueprint:
                 - person
                 - group
                 - zone
+    abwesend_heizen:
+      name: Trotzdem heizen, wenn niemand zuhause ist (optional)
+      description: >
+        Schalter-Helfer oder Binärsensor. Ist er "an", wird die Anwesenheit
+        ignoriert und nach Zeitplan geheizt. Urlaub, Sommer und offene
+        Fenster gelten weiterhin.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain:
+                - input_boolean
+                - binary_sensor
     urlaub:
       name: Urlaub (optional)
       description: >
@@ -126,6 +198,10 @@ variables:
   an_temp: !input an_temperatur
   aus_temp: !input aus_temperatur
   anwesenheit: !input anwesenheit
+  abwesend_heizen: !input abwesend_heizen
+  jahreszeit_entity: !input jahreszeit_entity
+  wintermonate: !input wintermonate
+  uebergangsmonate: !input uebergangsmonate
   urlaub: !input urlaub
   extra_fenster: !input zusaetzliche_fenster
   ausgeschlossen: !input ausgeschlossene_sensoren
@@ -169,10 +245,31 @@ variables:
       {{ states(anwesenheit) in ['on', 'home'] }}
     {% endif %}
 
+  ueberschreiben: "{{ abwesend_heizen not in ['', none] and is_state(abwesend_heizen, 'on') }}"
+
+  # Ergebnis: winter, uebergang oder sommer
+  jahreszeit: >
+    {% set s = (states(jahreszeit_entity) | lower | trim) if jahreszeit_entity not in ['', none] else '' %}
+    {% if s == 'winter' %}winter
+    {% elif s in ['übergang', 'uebergang'] %}uebergang
+    {% elif s == 'sommer' %}sommer
+    {% else %}
+      {% set m = now().month | string %}
+      {% if m in wintermonate | map('string') | list %}winter
+      {% elif m in uebergangsmonate | map('string') | list %}uebergang
+      {% else %}sommer
+      {% endif %}
+    {% endif %}
+
+  heizperiode: "{{ jahreszeit | trim != 'sommer' }}"
+
+  heizung_aus: "{{ not heizperiode or fenster_offen }}"
+
   urlaub_aktiv: "{{ urlaub not in ['', none] and is_state(urlaub, 'on') }}"
 
   ziel: >
-    {% if is_state(zeitplan, 'on') and jemand_zuhause and not urlaub_aktiv %}
+    {% if jahreszeit | trim == 'winter' and is_state(zeitplan, 'on')
+          and (jemand_zuhause or ueberschreiben) and not urlaub_aktiv %}
       {{ an_temp }}
     {% else %}
       {{ aus_temp }}
@@ -182,7 +279,7 @@ actions:
   - alias: Mittelwert als externen Messwert übergeben
     if:
       - condition: template
-        value_template: "{{ durchschnitt is number and externe | count > 0 }}"
+        value_template: "{{ heizperiode and durchschnitt is number and externe | count > 0 }}"
     then:
       - action: number.set_value
         continue_on_error: true
@@ -196,10 +293,10 @@ actions:
       for_each: "{{ thermostate }}"
       sequence:
         - choose:
-            - alias: Fenster offen → Heizung aus
+            - alias: Sommer oder Fenster offen → Heizung aus
               conditions:
                 - condition: template
-                  value_template: "{{ fenster_offen }}"
+                  value_template: "{{ heizung_aus }}"
               sequence:
                 - if:
                     - condition: template
@@ -212,7 +309,7 @@ actions:
                       data:
                         hvac_mode: "off"
           default:
-            - alias: Fenster zu → Heizung wieder einschalten
+            - alias: Winter und Fenster zu → Heizung wieder einschalten
               if:
                 - condition: template
                   value_template: "{{ is_state(repeat.item, 'off') }}"
