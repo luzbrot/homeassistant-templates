@@ -1,0 +1,193 @@
+blueprint:
+  name: Raumheizung mit Zeitplan, Fenster- und Urlaubserkennung
+  description: >
+    Setzt die Zieltemperatur aller Thermostate in einem Raum anhand eines
+    Zeitplans (an = Tag, aus = Nacht). Ist ein Fenster offen oder Urlaub aktiv,
+    wird auf die Absenktemperatur gesenkt. Der Mittelwert aller
+    Temperatursensoren im Raum kann optional als externer Messwert an die
+    Thermostate übergeben werden.
+  domain: automation
+  input:
+    raum:
+      name: Raum
+      description: Thermostate, Temperatursensoren und Fenstersensoren werden aus diesem Bereich gesammelt.
+      selector:
+        area: {}
+    zeitplan:
+      name: Heizzeitplan
+      description: Zeitplan-Helfer. An = Tagtemperatur, Aus = Nachttemperatur.
+      selector:
+        entity:
+          filter:
+            - domain: schedule
+    tag_temperatur:
+      name: Tagtemperatur
+      default: 21
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+          mode: box
+    nacht_temperatur:
+      name: Nachttemperatur
+      default: 17
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+          mode: box
+    absenk_temperatur:
+      name: Absenktemperatur (Fenster offen / Urlaub)
+      default: 12
+      selector:
+        number:
+          min: 5
+          max: 30
+          step: 0.5
+          unit_of_measurement: "°C"
+          mode: box
+    urlaub:
+      name: Urlaub (optional)
+      description: >
+        Entität, die während des Urlaubs "an" ist, z. B. ein Zeitplan,
+        ein Kalender, ein Schalter-Helfer oder ein Binärsensor.
+      default: ""
+      selector:
+        entity:
+          filter:
+            - domain:
+                - schedule
+                - calendar
+                - input_boolean
+                - binary_sensor
+    zusaetzliche_fenster:
+      name: Zusätzliche Fenstersensoren (optional)
+      description: >
+        Fenstersensoren, die keinem Bereich zugeordnet sind. Sensoren im Raum
+        mit der Geräteklasse "window" oder "opening" werden automatisch erkannt.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: binary_sensor
+    ausgeschlossene_sensoren:
+      name: Ausgeschlossene Temperatursensoren (optional)
+      description: >
+        Sensoren, die nicht in den Mittelwert eingehen sollen, z. B. Sensoren
+        direkt am Fenster, der interne Sensor des Thermostats oder
+        Sollwert-Sensoren.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: sensor
+              device_class: temperature
+    externe_temperatur:
+      name: Externer Messwert (optional)
+      description: >
+        Number-Entitäten der Thermostate, die eine externe Temperatur
+        annehmen (z. B. "External temperature input"). Der Mittelwert wird
+        dort eingetragen.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: number
+
+mode: single
+max_exceeded: silent
+
+triggers:
+  - trigger: time_pattern
+    minutes: "/2"
+  - trigger: state
+    entity_id: !input zeitplan
+  - trigger: homeassistant
+    event: start
+
+variables:
+  raum: !input raum
+  zeitplan: !input zeitplan
+  tag_temp: !input tag_temperatur
+  nacht_temp: !input nacht_temperatur
+  absenk_temp: !input absenk_temperatur
+  urlaub: !input urlaub
+  extra_fenster: !input zusaetzliche_fenster
+  ausgeschlossen: !input ausgeschlossene_sensoren
+  externe: !input externe_temperatur
+
+  # Plausibilitätsgrenzen: Werte außerhalb werden ignoriert
+  temp_min: 5
+  temp_max: 35
+
+  thermostate: >
+    {{ area_entities(raum)
+       | select('match', 'climate\.')
+       | select('has_value')
+       | list }}
+
+  durchschnitt: >
+    {% set ns = namespace(werte=[]) %}
+    {% for e in area_entities(raum) | select('match', 'sensor\.') | reject('in', ausgeschlossen) %}
+      {% if is_state_attr(e, 'device_class', 'temperature') and is_number(states(e)) %}
+        {% set v = states(e) | float %}
+        {% if temp_min <= v <= temp_max %}
+          {% set ns.werte = ns.werte + [v] %}
+        {% endif %}
+      {% endif %}
+    {% endfor %}
+    {{ (ns.werte | average) | round(1) if ns.werte | count > 0 else none }}
+
+  offene_fenster: >
+    {% set sensoren = area_entities(raum) | select('match', 'binary_sensor\.') | list %}
+    {% set fenster = (sensoren | select('is_state_attr', 'device_class', 'window') | list)
+                   + (sensoren | select('is_state_attr', 'device_class', 'opening') | list)
+                   + extra_fenster %}
+    {{ fenster | unique | select('is_state', 'on') | list }}
+
+  urlaub_aktiv: "{{ urlaub not in ['', none] and is_state(urlaub, 'on') }}"
+
+  ziel: >
+    {% if urlaub_aktiv or offene_fenster | count > 0 %}
+      {{ absenk_temp }}
+    {% elif is_state(zeitplan, 'on') %}
+      {{ tag_temp }}
+    {% else %}
+      {{ nacht_temp }}
+    {% endif %}
+
+actions:
+  - alias: Mittelwert als externen Messwert übergeben
+    if:
+      - condition: template
+        value_template: "{{ durchschnitt is number and externe | count > 0 }}"
+    then:
+      - action: number.set_value
+        continue_on_error: true
+        target:
+          entity_id: "{{ externe }}"
+        data:
+          value: "{{ durchschnitt }}"
+
+  - alias: Zieltemperatur setzen (nur wenn sie abweicht)
+    repeat:
+      for_each: "{{ thermostate }}"
+      sequence:
+        - if:
+            - condition: template
+              value_template: >
+                {{ state_attr(repeat.item, 'temperature') | float(0) != ziel | float }}
+          then:
+            - action: climate.set_temperature
+              continue_on_error: true
+              target:
+                entity_id: "{{ repeat.item }}"
+              data:
+                temperature: "{{ ziel | float }}"
